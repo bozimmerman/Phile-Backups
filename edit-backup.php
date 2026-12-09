@@ -295,7 +295,10 @@ $scriptType = $backup['script_type'] ?? 'bash';
                 not calendar boundaries. Within a tier, the most recent file per period is kept;
                 period groupings (daily, weekly, monthly, yearly) use calendar boundaries
                 (e.g. "1 per year" keeps the newest file from each calendar year, not one per
-                trailing 365 days). Files matching no tier are deleted.
+                trailing 365 days). In the final catch-all tier the period containing today is
+                still open, so its oldest file is kept instead — that way older files actually
+                accumulate instead of the keeper sliding forward on every run.
+                Files matching no tier are deleted.
             </p>
 
             <div id="tier-list" class="tier-list">

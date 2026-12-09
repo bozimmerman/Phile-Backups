@@ -179,6 +179,23 @@ function scanBackupFiles($pdo, $backup)
 
 
 /**
+ * Bucket key used to group files for a retention granularity.
+ * Weekly keys use the ISO week-numbering year ('o'), not the calendar year,
+ * so a file from Dec 29-31 does not share a bucket with the following Jan 1-4.
+ */
+function retentionBucketKey($gran, $timestamp)
+{
+    switch ($gran)
+    {
+        case 'weekly':  return date('o-W', $timestamp);
+        case 'monthly': return date('Y-m', $timestamp);
+        case 'yearly':  return date('Y',   $timestamp);
+        case 'daily':
+        default:        return date('Y-m-d', $timestamp);
+    }
+}
+
+/**
  * Apply retention tiers to a backup job. Returns ['kept' => [...], 'deleted' => [...]].
  * If $dryRun is true, files are not actually deleted.
  */
@@ -197,8 +214,13 @@ function applyRetention($pdo, $backup, $dryRun = false)
     $stmt->execute([$backup['id']]);
     $files = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
-    $keepIds     = [];
-    $tierGroups  = [];
+    $keepIds        = [];
+    $tierGroups     = [];
+    $hasBoundedTier = false;
+
+    foreach ($tiers as $tier)
+        if($tier['max_age_days'] !== null)
+            $hasBoundedTier = true;
 
     foreach ($files as $file)
     {
@@ -226,17 +248,27 @@ function applyRetention($pdo, $backup, $dryRun = false)
         }
         else
         {
-            switch ($gran)
+            $key = retentionBucketKey($gran, $mtime);
+
+            // In the unbounded catch-all tier, the bucket that contains "now" is still open.
+            // Keeping its newest file makes that keeper rotate forward every time a newer file
+            // ages past the last limit, so nothing older than the limit ever survives. Keep the
+            // oldest file of an open bucket instead -- it is still past the limit, and closed
+            // buckets keep their newest file. Only done when a bounded tier precedes the
+            // catch-all, so a single catch-all tier still keeps the freshest backup.
+            $openBucket = ($hasBoundedTier && $matchedTier['max_age_days'] === null && $key === retentionBucketKey($gran, $now));
+
+            if($openBucket)
             {
-                case 'daily':   $key = date('Y-m-d', $mtime); break;
-                case 'weekly':  $key = date('Y-W',   $mtime); break;
-                case 'monthly': $key = date('Y-m',   $mtime); break;
-                case 'yearly':  $key = date('Y',     $mtime); break;
-                default:        $key = date('Y-m-d', $mtime); break;
+                if(isset($tierGroups[$tidx][$key]))
+                    unset($keepIds[$tierGroups[$tidx][$key]]);
+                $tierGroups[$tidx][$key] = $file['id'];
+                $keepIds[$file['id']]    = true;
             }
+            else
             if(!isset($tierGroups[$tidx][$key]))
             {
-                $tierGroups[$tidx][$key] = true;
+                $tierGroups[$tidx][$key] = $file['id'];
                 $keepIds[$file['id']]    = true;
             }
         }

@@ -149,7 +149,8 @@ Retention is enforced automatically after each run. Tiers are evaluated top to b
 ### Notes
 
 - **Age limits** are rolling windows from now (e.g. "30 days" means 30 days before the current moment)
-- **Period groupings** (daily, weekly, monthly, yearly) use **calendar boundaries** -- "1 per week" keeps the newest file from each ISO calendar week, not one per rolling 7-day window
+- **Period groupings** (daily, weekly, monthly, yearly) use **calendar boundaries** -- "1 per week" keeps the newest file from each ISO calendar week (ISO week-year, so Dec 29-31 never shares a bucket with Jan 1-4), not one per rolling 7-day window
+- **The open period of the final catch-all tier keeps its oldest file**, not its newest. Otherwise the keeper of "1 per year" would be replaced every time a newer file aged past the preceding limit, and nothing older than that limit would ever survive. Closed periods (past weeks/months/years) keep their newest file.
 - **The cap** applies after tier rules and keeps the N newest tier-selected files
 - **No specific filename format** is required -- files are tracked by filesystem modification time, not name
 
