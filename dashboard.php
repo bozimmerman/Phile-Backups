@@ -28,10 +28,19 @@ if($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['runner_action']))
     $dataDir = $config['data_dir'];
     if($action === 'start')
     {
+        $current = getRunnerStatus($config);
+        if($current['status'] === 'running' || $current['status'] === 'stale')
+        {
+            $pidTxt = $current['pid'] ? ' (PID ' . $current['pid'] . ')' : '';
+            $_SESSION['pb_runner_msg'] = ['type' => 'warning', 'text' => 'Runner is already running' . $pidTxt . '.'];
+            header('Location: dashboard.php');
+            exit;
+        }
         if(!is_dir($dataDir))
             mkdir($dataDir, 0755, true);
         $logFile = $dataDir . '/runner_log.php';
-        file_put_contents($logFile, "<?php exit; ?>\n");
+        if(!file_exists($logFile) || filesize($logFile) === 0)
+            file_put_contents($logFile, "<?php exit; ?>\n");
         $runnerPath = escapeshellarg(__DIR__ . '/runner.php');
         // PHP_BINARY under php-fpm points to the fpm binary, not the CLI interpreter.
         // Find the actual CLI binary alongside it, or fall back to 'php' on PATH.
@@ -48,28 +57,56 @@ if($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['runner_action']))
             else
                 $phpBin = 'php';
         }
-        exec(escapeshellarg($phpBin) . " $runnerPath >> " . escapeshellarg($logFile) . " 2>&1 &");
+        $out = [];
+        exec(escapeshellarg($phpBin) . " $runnerPath >> " . escapeshellarg($logFile) . " 2>&1 & echo $!", $out);
+        $childPid = (int)trim((string)($out[0] ?? ''));
         sleep(1);
-        // Record the PID so we can distinguish a web-started runner from an external one.
-        $pidFile = $dataDir . '/runner_pid.php';
-        if(file_exists($pidFile))
-            file_put_contents($dataDir . '/runner_web_pid.php', "<?php exit; ?>\n" . readDataFile($pidFile));
-        $runnerMsg = ['type' => 'success', 'text' => 'Runner started.'];
+        $started = getRunnerStatus($config);
+        $webPid  = $childPid > 0 ? $childPid : (int)($started['pid'] ?? 0);
+        if($webPid > 0 && posix_kill($webPid, 0))
+        {
+            file_put_contents($dataDir . '/runner_web_pid.php', "<?php exit; ?>\n" . $webPid);
+            $_SESSION['pb_runner_msg'] = ['type' => 'success', 'text' => 'Runner started (PID ' . $webPid . ').'];
+        }
+        else
+        {
+            $_SESSION['pb_runner_msg'] = ['type' => 'error', 'text' => 'Runner failed to start; check the runner log.'];
+        }
     }
     elseif($action === 'stop')
     {
-        $pidFile = $dataDir . '/runner_pid.php';
-        if(file_exists($pidFile))
+        $current = getRunnerStatus($config);
+        $webPidFile = $dataDir . '/runner_web_pid.php';
+        $webPid     = file_exists($webPidFile) ? (int)readDataFile($webPidFile) : 0;
+        if(!in_array($current['status'], ['running', 'stale'], true) || !$current['pid'])
         {
-            $pid = (int)readDataFile($pidFile);
-            if($pid > 0)
-                posix_kill($pid, 15); // SIGTERM
-            @unlink($pidFile);
+            $_SESSION['pb_runner_msg'] = ['type' => 'warning', 'text' => 'Runner is not running.'];
         }
-        $runnerMsg = ['type' => 'success', 'text' => 'Stop signal sent to runner.'];
+        elseif($webPid !== (int)$current['pid'])
+        {
+            $_SESSION['pb_runner_msg'] = ['type' => 'warning', 'text' => 'Runner is managed externally (e.g. systemd) and cannot be stopped from here.'];
+        }
+        else
+        {
+            if(posix_kill((int)$current['pid'], 15))
+            {
+                @unlink($webPidFile);
+                $_SESSION['pb_runner_msg'] = ['type' => 'success', 'text' => 'Stop signal sent to runner.'];
+            }
+            else
+            {
+                $_SESSION['pb_runner_msg'] = ['type' => 'error', 'text' => 'Failed to send stop signal to runner.'];
+            }
+        }
     }
     header('Location: dashboard.php');
     exit;
+}
+
+if(isset($_SESSION['pb_runner_msg']))
+{
+    $runnerMsg = $_SESSION['pb_runner_msg'];
+    unset($_SESSION['pb_runner_msg']);
 }
 
 $runner = getRunnerStatus($config);
@@ -122,6 +159,10 @@ $jobs = $stmt->fetchAll(PDO::FETCH_ASSOC);
 </header>
 <div class="container">
 
+    <?php if($runnerMsg): ?>
+        <div class="<?= htmlspecialchars($runnerMsg['type']) ?>"><?= htmlspecialchars($runnerMsg['text']) ?></div>
+    <?php endif; ?>
+
     <!-- Runner status bar -->
     <div class="runner-bar" title="The scheduler is a background daemon that wakes every 30 seconds to check for due jobs. Start it once; it runs until stopped or the server restarts.">
         <span class="runner-label">Scheduler:</span>
@@ -140,16 +181,16 @@ $jobs = $stmt->fetchAll(PDO::FETCH_ASSOC);
         <?php
         $webPidFile    = $config['data_dir'] . '/runner_web_pid.php';
         $webPid        = file_exists($webPidFile) ? (int)readDataFile($webPidFile) : 0;
-        $externalRunner = ($runner['status'] === 'running' && $runner['pid'] && $webPid !== $runner['pid']);
+        $isActive      = in_array($runner['status'], ['running', 'stale'], true);
+        $externalRunner = ($isActive && (!$runner['pid'] || $webPid !== (int)$runner['pid']));
         ?>
         <div class="runner-actions">
-            <?php if($runner['status'] !== 'running'): ?>
+            <?php if($runner['status'] === 'stopped'): ?>
                 <form method="POST" style="margin:0;">
                     <input type="hidden" name="runner_action" value="start">
-                    <button type="submit" class="button success small"
-                        <?= $externalRunner ? 'disabled title="Runner is managed externally"' : '' ?>>Start Runner</button>
+                    <button type="submit" class="button success small">Start Runner</button>
                 </form>
-            <?php elseif(!$externalRunner): ?>
+            <?php elseif(!$externalRunner && $isActive): ?>
                 <form method="POST" style="margin:0;">
                     <input type="hidden" name="runner_action" value="stop">
                     <button type="submit" class="button danger small">Stop Runner</button>

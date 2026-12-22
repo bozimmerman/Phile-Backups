@@ -18,7 +18,7 @@
 /**
  * Execute a backup job's script. Returns ['exit_code' => int, 'output' => string].
  */
-function executeScript($backup)
+function executeScript($backup, $onTick = null)
 {
     $type    = $backup['script_type'];
     $content = $backup['script_content'] ?? '';
@@ -67,6 +67,8 @@ function executeScript($backup)
     ];
     $process = proc_open($cmd, $descriptors, $pipes);
     $output  = '';
+    if($onTick)
+        $onTick();
     if(is_resource($process))
     {
         fclose($pipes[0]);
@@ -77,6 +79,8 @@ function executeScript($backup)
         $done2   = false;
         while(!$done1 || !$done2)
         {
+            if($onTick)
+                $onTick();
             $read   = array_filter([$done1 ? null : $pipes[1], $done2 ? null : $pipes[2]]);
             $write  = null;
             $except = null;
@@ -178,11 +182,6 @@ function scanBackupFiles($pdo, $backup)
 }
 
 
-/**
- * Bucket key used to group files for a retention granularity.
- * Weekly keys use the ISO week-numbering year ('o'), not the calendar year,
- * so a file from Dec 29-31 does not share a bucket with the following Jan 1-4.
- */
 function retentionBucketKey($gran, $timestamp)
 {
     switch ($gran)
@@ -214,13 +213,20 @@ function applyRetention($pdo, $backup, $dryRun = false)
     $stmt->execute([$backup['id']]);
     $files = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
+    $boundedTiers  = [];
+    $catchAllTiers = [];
+    foreach ($tiers as $tier)
+    {
+        if($tier['max_age_days'] === null)
+            $catchAllTiers[] = $tier;
+        else
+            $boundedTiers[] = $tier;
+    }
+    $tiers = array_merge($boundedTiers, $catchAllTiers);
+
     $keepIds        = [];
     $tierGroups     = [];
-    $hasBoundedTier = false;
-
-    foreach ($tiers as $tier)
-        if($tier['max_age_days'] !== null)
-            $hasBoundedTier = true;
+    $hasBoundedTier = !empty($boundedTiers);
 
     foreach ($files as $file)
     {
@@ -250,12 +256,6 @@ function applyRetention($pdo, $backup, $dryRun = false)
         {
             $key = retentionBucketKey($gran, $mtime);
 
-            // In the unbounded catch-all tier, the bucket that contains "now" is still open.
-            // Keeping its newest file makes that keeper rotate forward every time a newer file
-            // ages past the last limit, so nothing older than the limit ever survives. Keep the
-            // oldest file of an open bucket instead -- it is still past the limit, and closed
-            // buckets keep their newest file. Only done when a bounded tier precedes the
-            // catch-all, so a single catch-all tier still keeps the freshest backup.
             $openBucket = ($hasBoundedTier && $matchedTier['max_age_days'] === null && $key === retentionBucketKey($gran, $now));
 
             if($openBucket)
@@ -322,7 +322,7 @@ function applyRetention($pdo, $backup, $dryRun = false)
  * Run a full backup job: execute script, scan files, log the run.
  * Returns the backup_runs row id.
  */
-function runBackupJob($pdo, $backup, $triggeredBy = 'manual', $streamOutput = false)
+function runBackupJob($pdo, $backup, $triggeredBy = 'manual', $streamOutput = false, $onTick = null)
 {
     $now = time();
 
@@ -333,7 +333,7 @@ function runBackupJob($pdo, $backup, $triggeredBy = 'manual', $streamOutput = fa
     if($streamOutput)
         echo "Starting backup: {$backup['name']}...\n";
 
-    $result   = executeScript($backup);
+    $result   = executeScript($backup, $onTick);
     $finished = time();
 
     if($streamOutput)
@@ -411,10 +411,7 @@ function getRunnerStatus($config)
     $pidFile       = $dataDir . '/runner_pid.php';
     $heartbeatFile = $dataDir . '/runner_heartbeat.php';
 
-    if(!file_exists($pidFile))
-        return ['status' => 'stopped', 'pid' => null, 'heartbeat' => null];
-
-    $pid       = (int)readDataFile($pidFile);
+    $pid       = file_exists($pidFile) ? (int)readDataFile($pidFile) : 0;
     $heartbeat = file_exists($heartbeatFile) ? (int)readDataFile($heartbeatFile) : null;
 
     if($pid > 0 && (posix_kill($pid, 0) || posix_get_last_error() === 1))
@@ -424,6 +421,9 @@ function getRunnerStatus($config)
             return ['status' => 'stale', 'pid' => $pid, 'heartbeat' => $heartbeat];
         return ['status' => 'running', 'pid' => $pid, 'heartbeat' => $heartbeat];
     }
+
+    if($heartbeat !== null && (time() - $heartbeat) <= 120)
+        return ['status' => 'running', 'pid' => null, 'heartbeat' => $heartbeat];
 
     return ['status' => 'stopped', 'pid' => null, 'heartbeat' => $heartbeat];
 }

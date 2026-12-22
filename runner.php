@@ -46,6 +46,7 @@ $dataDir       = $config['data_dir'];
 $pidFile       = $dataDir . '/runner_pid.php';
 $heartbeatFile = $dataDir . '/runner_heartbeat.php';
 $logFile       = $dataDir . '/runner_log.php';
+$lockFile      = $dataDir . '/runner_lock.php';
 
 if(!is_dir($dataDir))
     mkdir($dataDir, 0755, true);
@@ -72,11 +73,47 @@ function logLine($msg)
     echo $line;
 }
 
-file_put_contents($pidFile, "<?php exit; ?>\n" . getmypid());
+$isDaemon = !$once && !$jobId;
+$selfPid  = getmypid();
+$lockHandle = null;
+if($isDaemon)
+{
+    $lockHandle = @fopen($lockFile, 'c+');
+    if($lockHandle === false)
+    {
+        $err = error_get_last()['message'] ?? '';
+        logLine('Could not open lock file' . ($err !== '' ? ': ' . $err : '') . '; exiting.');
+        exit(1);
+    }
+    if(!flock($lockHandle, LOCK_EX | LOCK_NB))
+    {
+        $otherPid = file_exists($pidFile) ? readDataFile($pidFile) : '';
+        logLine('Runner already active' . ($otherPid !== '' ? ' (PID ' . $otherPid . ')' : '') . '; exiting.');
+        exit(0);
+    }
+    fseek($lockHandle, 0);
+    ftruncate($lockHandle, 0);
+    fwrite($lockHandle, "<?php exit; ?>\n");
+    fflush($lockHandle);
+    file_put_contents($pidFile, "<?php exit; ?>\n" . $selfPid);
+}
 
-logLine("Runner started (PID " . getmypid() . ")");
+logLine("Runner started (PID " . $selfPid . ")");
 if($once)    logLine("Mode: once");
 if($jobId)   logLine("Mode: single job $jobId");
+
+$heartbeatTick = null;
+if($isDaemon)
+{
+    $lastHeartbeat = 0;
+    $heartbeatTick = function() use ($heartbeatFile, &$lastHeartbeat) {
+        $now = time();
+        if($now - $lastHeartbeat < 5)
+            return;
+        file_put_contents($heartbeatFile, "<?php exit; ?>\n" . $now);
+        $lastHeartbeat = $now;
+    };
+}
 
 do
 {
@@ -86,7 +123,13 @@ do
     if(!$running)
         break;
 
-    file_put_contents($heartbeatFile, "<?php exit; ?>\n" . time());
+    if($isDaemon)
+    {
+        $pidContent = "<?php exit; ?>\n" . $selfPid;
+        if(!is_file($pidFile) || file_get_contents($pidFile) !== $pidContent)
+            file_put_contents($pidFile, $pidContent);
+        file_put_contents($heartbeatFile, "<?php exit; ?>\n" . time());
+    }
 
     try
     {
@@ -135,7 +178,7 @@ do
 
         try
         {
-            $runId = runBackupJob($pdo, $backup, 'scheduler', false);
+            $runId = runBackupJob($pdo, $backup, 'scheduler', false, $heartbeatTick);
             logLine("  Job #{$backup['id']} done (run $runId)");
 
             $tierStmt = $pdo->prepare("SELECT COUNT(*) FROM retention_tiers WHERE backup_id = ?");
@@ -169,5 +212,16 @@ do
 
 } while($running);
 
-@unlink($pidFile);
+if($isDaemon)
+{
+    $pidContent = "<?php exit; ?>\n" . $selfPid;
+    if(is_file($pidFile) && file_get_contents($pidFile) === $pidContent)
+        @unlink($pidFile);
+    @unlink($heartbeatFile);
+    if(is_resource($lockHandle))
+    {
+        flock($lockHandle, LOCK_UN);
+        fclose($lockHandle);
+    }
+}
 logLine("Runner stopped.");
